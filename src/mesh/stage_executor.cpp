@@ -665,7 +665,23 @@ std::vector<std::string> StageExecutor::config_reasons(int block) const {
   if (op->coord()->type() != "cartesian" && !cubed_sphere)
     why.push_back("geometry is " + op->coord()->type() +
                   ", not cartesian or a cubed sphere");
-  if (hydro->eos()->limiter()) why.push_back("the EOS limiter is on");
+  // the EOS limiter on a dry state (no species rows, no passive scalars) is
+  // device-only: NaN and floor clamps, the energy floor and the redo marks
+  // OR'd on the device (tests/test_graph_eos_limiter_dry.py). Its host read
+  // (the vapor repair's failure count), its collective (gather_x1 on an x1
+  // split) and the species and scalar positivity paths sit behind species
+  // rows or scalars, which stay refused
+  if (hydro->eos()->limiter()) {
+    int ny = pmb->phydro->peos->nvar() - ICY;
+    if (ny > 0)
+      why.push_back("the EOS limiter is on with species rows (" +
+                    std::to_string(ny) +
+                    "); capture allows it on a dry state only");
+    if (pmb->pscalar && pmb->pscalar->nvar() > 0)
+      why.push_back(
+          "the EOS limiter is on with passive scalars; capture allows it on a "
+          "dry state only");
+  }
   // an allow-list of the equations of state and Riemann solvers a capture
   // test covers (tests/test_graph_capture_lifts.py, the graph = eager tests);
   // every other one (aneos, moist-mixture, shallow-water; roe, shallow-roe,
