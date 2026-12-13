@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // base
@@ -25,18 +26,46 @@ namespace snap {
 #ifdef NETCDFOUTPUT
 namespace {
 
-#define SNAP_NETCDF_CHECK(call)                                      \
-  do {                                                               \
-    int status__ = (call);                                           \
-    if (status__ != NC_NOERR) {                                      \
-      throw std::runtime_error(std::string(#call) +                  \
-                               " failed: " + nc_strerror(status__)); \
-    }                                                                \
+// Every netCDF-C call of this writer goes through here: a failed call throws,
+// naming the call, where it failed (`where`, only built on failure) and the
+// netCDF reason, instead of leaving a corrupt file behind a clean exit (#429).
+#define SNAP_NETCDF_CHECK(call, where)                                        \
+  do {                                                                        \
+    int status__ = (call);                                                    \
+    if (status__ != NC_NOERR) {                                               \
+      throw std::runtime_error(std::string(#call) + " failed on " + (where) + \
+                               ": " + nc_strerror(status__));                 \
+    }                                                                         \
   } while (false)
 
-void put_text(int f, int v, char const* key, std::string const& text) {
-  nc_put_att_text(f, v, key, text.size(), text.c_str());
+// "<file>" and, for a variable, ", variable '<name>'": the place of a failure
+std::string nc_where(int f, int v) {
+  std::string where = "netcdf id " + std::to_string(f);
+  size_t len = 0;
+  if (nc_inq_path(f, &len, nullptr) == NC_NOERR) {
+    std::vector<char> path(len + 1, '\0');
+    if (nc_inq_path(f, nullptr, path.data()) == NC_NOERR) where = path.data();
+  }
+  char name[NC_MAX_NAME + 1];
+  if (v == NC_GLOBAL) return where + ", global attributes";
+  if (nc_inq_varname(f, v, name) == NC_NOERR)
+    return where + ", variable '" + name + "'";
+  return where + ", variable id " + std::to_string(v);
 }
+
+void put_text(int f, int v, char const* key, std::string const& text) {
+  SNAP_NETCDF_CHECK(nc_put_att_text(f, v, key, text.size(), text.c_str()),
+                    nc_where(f, v) + ", attribute '" + key + "'");
+}
+
+// closes the file when a failed call throws, so the error does not leak it
+struct OpenFile {
+  int id = -1;
+  ~OpenFile() {
+    if (id >= 0) nc_close(id);
+  }
+  int release() { return std::exchange(id, -1); }
+};
 
 // NC_FLOAT keeps ~7 significant digits: a relative change below ~1e-7 in a
 // field, or a time step below ~1e-7 * t, does not show in the file.
@@ -51,12 +80,20 @@ struct Values {
       t = t.contiguous();
     else
       t = t.to(torch::kFloat32).contiguous();
-    if (!start && dbl) nc_put_var_double(f, v, t.data_ptr<double>());
-    if (!start && !dbl) nc_put_var_float(f, v, t.data_ptr<float>());
+    if (!start && dbl)
+      SNAP_NETCDF_CHECK(nc_put_var_double(f, v, t.data_ptr<double>()),
+                        nc_where(f, v));
+    if (!start && !dbl)
+      SNAP_NETCDF_CHECK(nc_put_var_float(f, v, t.data_ptr<float>()),
+                        nc_where(f, v));
     if (start && dbl)
-      nc_put_vara_double(f, v, start, count, t.data_ptr<double>());
+      SNAP_NETCDF_CHECK(
+          nc_put_vara_double(f, v, start, count, t.data_ptr<double>()),
+          nc_where(f, v));
     if (start && !dbl)
-      nc_put_vara_float(f, v, start, count, t.data_ptr<float>());
+      SNAP_NETCDF_CHECK(
+          nc_put_vara_float(f, v, start, count, t.data_ptr<float>()),
+          nc_where(f, v));
   }
 };
 
@@ -78,9 +115,10 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
   std::string fname =
       pmb->options->output_dir() + "/" + pmb->options->basename() + ".block" +
       std::to_string(rank) + "." + op.file_id() + "." + number + ".nc";
-  int ifile;
+  OpenFile file;
   make_output_dir(pmb);
-  SNAP_NETCDF_CHECK(nc_create(fname.c_str(), NC_NETCDF4, &ifile));
+  SNAP_NETCDF_CHECK(nc_create(fname.c_str(), NC_NETCDF4, &file.id), fname);
+  int const ifile = file.id;
 
   bool sl[3] = {!op.x1_slice().empty(), !op.x2_slice().empty(),
                 !op.x3_slice().empty()};
@@ -88,13 +126,16 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
   int nf[3];
   for (int d = 0; d < 3; ++d) nf[d] = nc[d] + (nc[d] > 1 && !sl[d]);
   // dimensions: time, then x<d> and its faces when it has cells or a slice
-  int idt, idx[3], idxf[3];
-  nc_def_dim(ifile, "time", NC_UNLIMITED, &idt);
+  int idt = -1, idx[3] = {-1, -1, -1}, idxf[3] = {-1, -1, -1};
+  SNAP_NETCDF_CHECK(nc_def_dim(ifile, "time", NC_UNLIMITED, &idt),
+                    fname + ", dimension 'time'");
   for (int d = 0; d < 3; ++d) {
     std::string x = "x" + std::to_string(d + 1);
-    nc_def_dim(ifile, x.c_str(), nc[d], &idx[d]);
+    SNAP_NETCDF_CHECK(nc_def_dim(ifile, x.c_str(), nc[d], &idx[d]),
+                      fname + ", dimension '" + x + "'");
     if (nc[d] > 1 || sl[d])
-      nc_def_dim(ifile, (x + "f").c_str(), nf[d], &idxf[d]);
+      SNAP_NETCDF_CHECK(nc_def_dim(ifile, (x + "f").c_str(), nf[d], &idxf[d]),
+                        fname + ", dimension '" + x + "f'");
   }
 
   auto layout = pmb->get_layout();
@@ -107,8 +148,9 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
 
   Values val{op.double_precision()};
   const nc_type nctype = val.dbl ? NC_DOUBLE : NC_FLOAT;
-  int ivt, ivx[3], ivxf[3];
-  nc_def_var(ifile, "time", nctype, 1, &idt, &ivt);
+  int ivt = -1, ivx[3] = {-1, -1, -1}, ivxf[3] = {-1, -1, -1};
+  SNAP_NETCDF_CHECK(nc_def_var(ifile, "time", nctype, 1, &idt, &ivt),
+                    fname + ", variable 'time'");
   put_text(ifile, ivt, "axis", "T");
   put_text(ifile, ivt, "units", "s");
   put_text(ifile, ivt, "long_name", "time");
@@ -117,7 +159,9 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
       horizontal_axis_units(pmb->options->coord()->type());
   for (int d = 0; d < 3; ++d) {
     auto t = axis_text(d, hunits);
-    nc_def_var(ifile, t.name.c_str(), nctype, 1, &idx[d], &ivx[d]);
+    SNAP_NETCDF_CHECK(
+        nc_def_var(ifile, t.name.c_str(), nctype, 1, &idx[d], &ivx[d]),
+        fname + ", variable '" + t.name + "'");
     put_text(ifile, ivx[d], "axis", t.axis);
     put_text(ifile, ivx[d], "units", t.units);
     put_text(ifile, ivx[d], "long_name", t.center);
@@ -133,13 +177,20 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
       pos[2] += offset;
       pos[3] += offset;
     }
-    nc_put_att_int(ifile, ivx[d], "domain_decomposition", NC_INT, 4, pos);
+    SNAP_NETCDF_CHECK(
+        nc_put_att_int(ifile, ivx[d], "domain_decomposition", NC_INT, 4, pos),
+        nc_where(ifile, ivx[d]) + ", attribute 'domain_decomposition'");
     if (nc[d] > 1 || sl[d]) {
-      nc_def_var(ifile, (t.name + "f").c_str(), nctype, 1, &idxf[d], &ivxf[d]);
+      SNAP_NETCDF_CHECK(nc_def_var(ifile, (t.name + "f").c_str(), nctype, 1,
+                                   &idxf[d], &ivxf[d]),
+                        fname + ", variable '" + t.name + "f'");
       put_text(ifile, ivxf[d], "units", t.units);
       put_text(ifile, ivxf[d], "long_name", t.face);
       if (!sl[d]) pos[0]--, pos[2]--;
-      nc_put_att_int(ifile, ivxf[d], "domain_decomposition", NC_INT, 4, pos);
+      SNAP_NETCDF_CHECK(
+          nc_put_att_int(ifile, ivxf[d], "domain_decomposition", NC_INT, 4,
+                         pos),
+          nc_where(ifile, ivxf[d]) + ", attribute 'domain_decomposition'");
     }
   }
 
@@ -165,7 +216,9 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
                 count_blocks(op.x3_slice(), co->global_x3min(),
                              co->global_x3max(), layout->options->nb(3));
   if (cs) nbtotal *= 6;
-  nc_put_att_int(ifile, NC_GLOBAL, "NumFilesInSet", NC_INT, 1, &nbtotal);
+  SNAP_NETCDF_CHECK(
+      nc_put_att_int(ifile, NC_GLOBAL, "NumFilesInSet", NC_INT, 1, &nbtotal),
+      fname + ", attribute 'NumFilesInSet'");
 
   // file axes are (time, x1, x3, x2); a face grid swaps in its face axis
   auto pmeta = MetadataTable::GetInstance();
@@ -174,9 +227,10 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
     auto [ndim, dims] = field_dims(fr.kind(f), idt, idx, idxf);
     for (auto const& raw_name : f.names()) {
       int iv;
-      SNAP_NETCDF_CHECK(nc_def_var(ifile,
-                                   sanitize_netcdf_name(raw_name).c_str(),
-                                   nctype, ndim, dims.data(), &iv));
+      SNAP_NETCDF_CHECK(
+          nc_def_var(ifile, sanitize_netcdf_name(raw_name).c_str(), nctype,
+                     ndim, dims.data(), &iv),
+          fname + ", variable '" + raw_name + "'");
       auto attr = pmeta->GetUnits(raw_name);
       if (attr != "") put_text(ifile, iv, "units", attr);
       attr = pmeta->GetLongName(raw_name);
@@ -184,7 +238,7 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
       var_ids.push_back(iv);
     }
   }
-  SNAP_NETCDF_CHECK(nc_enddef(ifile));
+  SNAP_NETCDF_CHECK(nc_enddef(ifile), fname);
 
   size_t start[4] = {0, 0, 0, 0}, one = 1;
   val.put(ifile, ivt, torch::tensor({time}, torch::kFloat64), start, &one);
@@ -226,7 +280,7 @@ void NetcdfSink::write(MeshBlockImpl* pmb, Frame const& fr,
     for (int n = 0; n < f.nvar(); ++n)
       val.put(ifile, *iv++, fr.pack(f, n), start, count);
   }
-  SNAP_NETCDF_CHECK(nc_close(ifile));
+  SNAP_NETCDF_CHECK(nc_close(file.release()), fname);
 }
 
 void NetcdfSink::combine(MeshBlockImpl* pmb, OutputOptionsImpl const& op,

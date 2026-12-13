@@ -877,6 +877,27 @@ if (NOT APPLE)
       LABELS "restart;examples"
     )
 
+    # a failed netCDF-C call in the netcdf writer stops the run (#429): a
+    # preloaded library makes one call fail (RTLD_NEXT, Linux only)
+    if(NETCDF)
+      add_library(netcdf_fault_inject MODULE netcdf_fault_inject.c)
+      target_link_libraries(netcdf_fault_inject PRIVATE ${CMAKE_DL_LIBS})
+      add_test(
+        NAME test_netcdf_return_codes
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/run_netcdf_return_codes.py
+                --build-dir ${CMAKE_BINARY_DIR}
+                --build-type release
+                --inject $<TARGET_FILE:netcdf_fault_inject>
+      )
+      set_tests_properties(test_netcdf_return_codes PROPERTIES
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/tests
+        TIMEOUT 300
+        SKIP_RETURN_CODE 125
+        LABELS "output;examples"
+      )
+    endif()
+
     # a failed combine on the root rank stops every rank (two ranks, gloo)
     add_test(
       NAME test_combine_root_throw
