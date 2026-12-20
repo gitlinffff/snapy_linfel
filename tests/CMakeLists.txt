@@ -662,6 +662,13 @@ snapy_add_python_test(test_perturbation_no_cast TIMEOUT 300 LABELS "python;hydro
 set_tests_properties(test_perturbation_no_cast_python PROPERTIES SKIP_RETURN_CODE 125)
 # lane 3: a moist FP32 perturbation step converts only in the phase step's FP64 solve (CPU, and CUDA when built)
 snapy_add_python_test(test_perturbation_moist_no_cast TIMEOUT 300 LABELS "python;hydro;perturbation")
+# #443: FP32 LMARS under dynamics.perturbation, one case per promise (admission,
+# no-cast on CUDA, Cartesian rest); nocast skips (125) without a CUDA build
+foreach(case admission nocast rest)
+  snapy_add_python_test(test_lmars_fp32_${case} SCRIPT test_lmars_fp32_perturbation.py
+    ARGS --case ${case} TIMEOUT 300 LABELS "python;hydro;perturbation;fp32-dynamics")
+endforeach()
+set_tests_properties(test_lmars_fp32_nocast_python PROPERTIES SKIP_RETURN_CODE 125)
 # a 2-block FP32 perturbation Mesh.initialize returns (no GIL deadlock in run_block_jobs);
 # each arm runs in a child under a 90 s limit, so a hang fails instead of stalling ctest
 snapy_add_python_test(test_mesh_initialize_gil TIMEOUT 240
